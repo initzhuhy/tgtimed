@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Telegram定时任务管理</title>
+    <link rel="stylesheet" href="style.css?v=2.5">
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <script src="https://unpkg.com/axios/dist/axios.min.js"></script>
+</head>
+<body>
+    <div id="app">
+        <!-- 头部 -->
+        <header class="header">
+            <h1>📱 Telegram定时任务管理</h1>
+            <div class="header-actions">
+                <button @click="refreshStatus" class="btn btn-secondary">刷新状态</button>
+                <button @click="showAddTask = true" class="btn btn-primary">➕ 添加任务</button>
+            </div>
+        </header>
+
+        <!-- 认证状态栏 -->
+        <div v-if="!authStatus.authenticated" class="auth-bar">
+            <span>⚠️ 需要登录Telegram账号才能发送消息</span>
+            <button @click="showLogin = true" class="btn btn-primary btn-sm">登录</button>
+        </div>
+        <div v-else class="auth-bar auth-success">
+            <span>✅ 已连接到Telegram账号</span>
+        </div>
+
+        <!-- 系统状态 -->
+        <div class="status-bar" :class="{'status-error': !systemStatus.scheduler_running}">
+            <span v-if="systemStatus.scheduler_running">
+                ✅ 调度器运行中 | 活跃任务: {{ systemStatus.active_jobs }}
+            </span>
+            <span v-else>
+                ❌ 调度器未运行
+            </span>
+        </div>
+
+        <!-- 主要内容区域 -->
+        <main class="main-content">
+            <!-- 导航标签 -->
+            <div class="tabs">
+                <button 
+                    @click="activeTab = 'tasks'" 
+                    :class="{'active': activeTab === 'tasks'}"
+                    class="tab-button"
+                >
+                    📋 任务管理
+                </button>
+                <button 
+                    @click="activeTab = 'logs'" 
+                    :class="{'active': activeTab === 'logs'}"
+                    class="tab-button"
+                >
+                    📊 执行日志
+                </button>
+            </div>
+
+            <!-- 任务管理页面 -->
+            <div v-if="activeTab === 'tasks'" class="tab-content">
+                <div class="task-list">
+                    <div v-if="tasks.length === 0" class="empty-state">
+                        <p>暂无任务，点击"添加任务"创建第一个定时任务</p>
+                    </div>
+                    
+                    <div v-for="task in tasks" :key="task.id" class="task-card">
+                        <div class="task-header">
+                            <h3>{{ task.name }}</h3>
+                            <div class="task-status">
+                                <span :class="{'status-active': task.is_active, 'status-inactive': !task.is_active}">
+                                    {{ task.is_active ? '✅ 启用' : '⏸️ 禁用' }}
+                                </span>
+                            </div>
+                        </div>
+                        
+                        <div class="task-details">
+                            <p><strong>目标:</strong> {{ task.target_id }}</p>
+                            <p><strong>消息:</strong> {{ task.message_content }}</p>
+                            <p><strong>定时:</strong> {{ task.cron_expression }}</p>
+                            <p><strong>创建时间:</strong> {{ formatDate(task.created_at) }}</p>
+                        </div>
+                        
+                        <div class="task-actions">
+                            <button @click="executeTask(task.id)" class="btn btn-success btn-sm">▶️ 立即执行</button>
+                            <button @click="toggleTask(task.id)" class="btn btn-secondary btn-sm">
+                                {{ task.is_active ? '⏸️ 禁用' : '▶️ 启用' }}
+                            </button>
+                            <button @click="editTask(task)" class="btn btn-primary btn-sm">✏️ 编辑</button>
+                            <button @click="deleteTask(task.id)" class="btn btn-danger btn-sm">🗑️ 删除</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 执行日志页面 -->
+            <div v-if="activeTab === 'logs'" class="tab-content">
+                <div class="log-filters">
+                    <select v-model="logFilter.task_id" @change="loadLogs">
+                        <option value="">所有任务</option>
+                        <option v-for="task in tasks" :key="task.id" :value="task.id">
+                            {{ task.name }}
+                        </option>
+                    </select>
+                    <select v-model="logFilter.status" @change="loadLogs">
+                        <option value="">所有状态</option>
+                        <option value="success">成功</option>
+                        <option value="failed">失败</option>
+                    </select>
+                    <button @click="clearLogs" class="btn btn-danger btn-sm">🗑️ 清理日志</button>
+                    
+                    <!-- 自动刷新控制 -->
+                    <div class="auto-refresh-controls">
+                        <button @click="toggleAutoRefresh" :class="['btn', 'btn-sm', autoRefresh.enabled ? 'btn-success' : 'btn-secondary']">
+                            {{ autoRefresh.enabled ? '🔄 自动刷新' : '⏸️ 手动模式' }}
+                        </button>
+                        <select @change="setRefreshInterval($event.target.value)" :value="autoRefresh.interval / 1000" class="refresh-interval-select">
+                            <option value="15">15秒</option>
+                            <option value="30">30秒</option>
+                            <option value="60">1分钟</option>
+                            <option value="120">2分钟</option>
+                        </select>
+                        <button @click="loadLogs" class="btn btn-primary btn-sm">🔄 立即刷新</button>
+                    </div>
+                </div>
+
+                <div class="log-list">
+                    <!-- 自动刷新状态指示器 -->
+                    <div v-if="autoRefresh.enabled && activeTab === 'logs'" class="auto-refresh-indicator">
+                        <span class="refresh-dot"></span>
+                        自动刷新已启用 ({{ autoRefresh.interval / 1000 }}秒间隔)
+                    </div>
+                    
+                    <div v-if="logs.length === 0" class="empty-state">
+                        <p>暂无执行日志</p>
+                    </div>
+                    
+                    <div v-for="log in logs" :key="log.id" class="telegram-message" :class="{'telegram-status-success': log.status === 'success', 'telegram-status-failed': log.status === 'failed'}">
+                        <div class="telegram-header">
+                            <div class="telegram-avatar">
+                                {{ getAvatarLetter(log.task_name) }}
+                            </div>
+                            <div class="telegram-sender">{{ log.task_name }}</div>
+                            <div class="telegram-time">{{ getShortTime(log.executed_at) }}</div>
+                        </div>
+                        <div class="telegram-content">
+                            <div v-if="log.response_message" v-html="formatTelegramMessage(log.response_message)"></div>
+                            <div v-if="log.error_message" class="telegram-error-content">
+                                <strong>❌ 执行失败:</strong><br>
+                                <span v-html="formatTelegramMessage(log.error_message)"></span>
+                            </div>
+                            <div v-if="!log.response_message && !log.error_message" class="telegram-default-content">
+                                {{ log.status === 'success' ? '✅ 任务执行成功' : '❌ 任务执行失败' }}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- 添加/编辑任务模态框 -->
+        <div v-if="showAddTask || editingTask" class="modal-overlay" @click="closeModal">
+            <div class="modal" @click.stop>
+                <div class="modal-header">
+                    <h2>{{ editingTask ? '编辑任务' : '添加任务' }}</h2>
+                    <button @click="closeModal" class="btn-close">✕</button>
+                </div>
+                
+                <form @submit.prevent="saveTask" class="modal-body">
+                    <div class="form-group">
+                        <label>任务名称</label>
+                        <input v-model="taskForm.name" type="text" required placeholder="例如: 每日签到">
+                    </div>
+                    
+                    <div class="form-group">
+                        <label>目标ID</label>
+                        <input v-model="taskForm.target_id" type="text" required placeholder="例如: @LSMCDLXBOT 或 123456789">
+                        <small>可以是用户名(@username)或聊天ID</small>
+                    </div>
+                    
+                    <div class="form-group">
+                        <label>发送内容</label>
+                        <textarea v-model="taskForm.message_content" required placeholder="例如: /sign"></textarea>
+                    </div>
+                    
+                    <div class="form-group">
+                        <label>定时策略 (CRON表达式)</label>
+                        <input v-model="taskForm.cron_expression" type="text" required placeholder="例如: 0 9 * * * (每天9点)">
+                        <small>
+                            常用示例: 
+                            <a href="#" @click.prevent="taskForm.cron_expression = '0 9 * * *'">每天9点</a> | 
+                            <a href="#" @click.prevent="taskForm.cron_expression = '0 */6 * * *'">每6小时</a> | 
+                            <a href="#" @click.prevent="taskForm.cron_expression = '0 9 * * 1'">每周一9点</a>
+                        </small>
+                    </div>
+                    
+                    <div class="form-group">
+                        <label>
+                            <input v-model="taskForm.is_active" type="checkbox">
+                            启用任务
+                        </label>
+                    </div>
+                    
+                    <div class="modal-actions">
+                        <button type="button" @click="closeModal" class="btn btn-secondary">取消</button>
+                        <button type="submit" class="btn btn-primary">{{ editingTask ? '更新' : '创建' }}</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- 登录模态框 -->
+        <div v-if="showLogin" class="modal-overlay" @click="closeLoginModal">
+            <div class="modal" @click.stop>
+                <div class="modal-header">
+                    <h2>登录Telegram账号</h2>
+                    <button @click="closeLoginModal" class="btn-close">✕</button>
+                </div>
+                
+                <div class="modal-body">
+                    <div v-if="!loginStep.needsCode && !loginStep.needsPassword">
+                        <p>请输入您的手机号码（包含国家代码）：</p>
+                        <div class="form-group">
+                            <label>手机号码</label>
+                            <input v-model="loginForm.phone" type="tel" placeholder="+86 138 0013 8000" required>
+                            <small>格式：+国家代码 手机号码</small>
+                        </div>
+                        <div class="modal-actions">
+                            <button @click="closeLoginModal" class="btn btn-secondary">取消</button>
+                            <button @click="sendCode" class="btn btn-primary">发送验证码</button>
+                        </div>
+                    </div>
+                    
+                    <div v-else-if="loginStep.needsCode">
+                        <p>验证码已发送到您的手机，请输入验证码：</p>
+                        <div class="form-group">
+                            <label>验证码</label>
+                            <input v-model="loginForm.code" type="text" placeholder="12345" required>
+                        </div>
+                        <div class="modal-actions">
+                            <button @click="closeLoginModal" class="btn btn-secondary">取消</button>
+                            <button @click="verifyCode" class="btn btn-primary">验证</button>
+                        </div>
+                    </div>
+                    
+                    <div v-else-if="loginStep.needsPassword">
+                        <p>您启用了两步验证，请输入密码：</p>
+                        <div class="form-group">
+                            <label>两步验证密码</label>
+                            <input v-model="loginForm.password" type="password" required>
+                        </div>
+                        <div class="modal-actions">
+                            <button @click="closeLoginModal" class="btn btn-secondary">取消</button>
+                            <button @click="verifyPassword" class="btn btn-primary">登录</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 消息提示 -->
+        <div v-if="message.text" :class="['message', message.type]">
+            {{ message.text }}
+        </div>
+    </div>
+
+    <script src="script.js?v=2.4"></script>
+</body>
+</html>
